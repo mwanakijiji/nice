@@ -563,13 +563,40 @@ def main():
         sci_e, bkg_e, dark_pedestal_e, camera.read_noise, lambda_map
     )
 
-    # plot the results
-    plt.plot(wavelength, snr)
-    plt.xlabel('Wavelength [um]')
-    plt.ylabel('SNR')
-    plt.show()
+    # FYI plots
+    plot_dir = Path(__file__).resolve().parent / 'plots'
+    plot_dir.mkdir(exist_ok=True)
 
-    # save the results
+    fig, ax = plt.subplots(figsize=(6, 4))
+    ax.plot(_numeric(src_sci.wavelength), _numeric(src_sci.flux))
+    ax.set_xlabel('Wavelength [µm]')
+    ax.set_ylabel('Source flux [photon / s / µm]')
+    ax.set_yscale('log')
+    ax.set_title('Blackbody source')
+    fig.tight_layout()
+    fig.savefig(plot_dir / 'source_spectrum.png', dpi=150)
+    plt.close(fig)
+
+    fig, ax = plt.subplots(figsize=(6, 5))
+    sci = _numeric(sci_e)
+    shown = np.ma.masked_where(sci <= 0, sci)
+    image = ax.imshow(shown, origin='upper', cmap='magma')
+    ax.set_xlabel('x [pix]')
+    ax.set_ylabel('y [pix]')
+    ax.set_title('Science electrons')
+    fig.colorbar(image, ax=ax, label='electrons / pix')
+    fig.tight_layout()
+    fig.savefig(plot_dir / 'detector_science.png', dpi=150)
+    plt.close(fig)
+
+    fig, ax = plt.subplots(figsize=(6, 4))
+    ax.plot(_numeric(wavelength), snr)
+    ax.set_xlabel('Wavelength [µm]')
+    ax.set_ylabel('SNR per read')
+    ax.set_title('Spectral signal-to-noise')
+    fig.tight_layout()
+    fig.savefig(plot_dir / 'snr_spectrum.png', dpi=150)
+    plt.close(fig)
 
     return
 
