@@ -5,11 +5,13 @@
 #   2.) a map of the full detector showing where each tile is (red borders)
 #   3.) a map of the full detector showing the bad pixels in red, with the number per tile
 #   4.) bar plots of the median CDS along the horizontal and vertical strips
+#   5.) an estimate of the read noise from differences of pairs of tiles, and its CDF
 #
 # Tile coordinates are from the 'MCT Subarray Tiles' sheet; directory names are from log_20261110.txt
 #
 # Temps during acquisition: H2RG 60 K, Inner Sanctum 61 K, ASIC 85 K, Rad shield 163 K
 
+import itertools
 import os
 from typing import Any
 
@@ -41,6 +43,11 @@ trim = (5, 5)
 
 # outlier threshold for bad pixels
 n_sigma_bad = 5
+
+# number of pairs of different tiles to use for the read noise estimate, and the random seed
+# for choosing them (so the result is reproducible)
+n_pairs_read_noise = 'all'
+seed_read_noise = 0
 
 # --- tile definitions ---
 # tiles[name] = (subdir, x_start, x_stop, y_start, y_stop); coordinates are inclusive, from the
@@ -82,6 +89,104 @@ names_corners = [f'C{i}' for i in range(1, 5)]
 names_horiz = [f'H{i}' for i in range(1, 18)]
 # the vertical strip passes through the center tile, which is H9
 names_vert = [f'V{i}' if i != 9 else 'H9' for i in range(1, 18)]
+
+
+def find_read_noise(N_pairs, seed=0):
+    '''
+    Read in N_pairs pairs of different tiles, trim them, apply the bad pixel mask,
+    and find the read noise by taking the remaining pixels and finding
+    sigma_read = stdev(frame_1 - frame_2) / np.sqrt(2)
+
+    The pairs are drawn at random (without repetition) from all unordered pairs of
+    distinct tiles. Pass N_pairs='all' to use every such pair. A pixel is used only
+    if it is finite and not flagged as bad in either tile of the pair.
+
+    INPUTS:
+    N_pairs (int or 'all'): number of pairs of tiles to use, or 'all' for every pair
+    seed (int): seed for the random choice of pairs; unused when N_pairs is 'all'
+
+    OUTPUTS:
+    sigma_read_array (ndarray[float]): read noise (ADU) from each pair
+    pair_names (list[tuple[str, str]]): the tile names of each pair, in the same order
+    '''
+
+    all_pairs = list(itertools.combinations(tiles.keys(), 2))
+    if N_pairs == 'all' or N_pairs >= len(all_pairs):
+        if N_pairs != 'all' and N_pairs > len(all_pairs):
+            print(f'  Requested {N_pairs} pairs, but there are only {len(all_pairs)}; using all of them')
+        pair_names = all_pairs
+    else:
+        rng = np.random.default_rng(seed)
+        idx_pairs = rng.choice(len(all_pairs), size=N_pairs, replace=False)
+        pair_names = [all_pairs[i] for i in idx_pairs]
+
+    # a tile can appear in more than one pair; keep each tile's trimmed frame and bad pixel
+    # mask after the first use, so it is not read from disk and masked again
+    cache = {}
+    def get_tile(name):
+        if name not in cache:
+            cds = read_cds_result(os.path.join(data_dir_parent, tiles[name][0]), trim=trim)
+            _, mask_bad, _ = find_bad_pixels(cds, n_sigma=n_sigma_bad)
+            cache[name] = (cds, mask_bad)
+        return cache[name]
+
+    sigma_read_array = []
+    for name_1, name_2 in pair_names:
+        frame_1, mask_1 = get_tile(name_1)
+        frame_2, mask_2 = get_tile(name_2)
+
+        if frame_1.shape != frame_2.shape:
+            print(f'  Skipping pair ({name_1}, {name_2}): shapes {frame_1.shape} and {frame_2.shape} differ')
+            continue
+
+        # keep pixels that are finite and good in both tiles
+        good = ~mask_1 & ~mask_2 & np.isfinite(frame_1) & np.isfinite(frame_2)
+        diff = frame_1[good] - frame_2[good]
+
+        sigma_read = np.std(diff) / np.sqrt(2)
+        sigma_read_array.append(sigma_read)
+        print(f'  pair ({label_for_tile(name_1)}, {label_for_tile(name_2)}): '
+              f'{np.sum(good)} good pix, sigma_read = {sigma_read:.2f} ADU')
+
+    return np.array(sigma_read_array), pair_names
+
+
+def plot_read_noise_cdf(sigma_read_array, file_name_write=None):
+    '''
+    Plot the empirical cumulative distribution function of the read noise values from the
+    pairs of tiles, with a vertical line at the median
+
+    INPUTS:
+    sigma_read_array (ndarray[float]): read noise (ADU) from each pair of tiles
+    file_name_write (str or None): file to write the plot to; the plot is displayed if None
+
+    OUTPUTS:
+    None (saves a plot, or displays it if file_name_write is None)
+    '''
+
+    # empirical CDF: fraction of pairs with read noise <= each sorted value
+    x_sorted = np.sort(sigma_read_array)
+    cdf = np.arange(1, len(x_sorted) + 1) / len(x_sorted)
+    median_read = np.median(sigma_read_array)
+
+    fig, ax = plt.subplots(figsize=(8, 5))
+    ax.step(x_sorted, cdf, where='post', color='tab:blue', linewidth=2)
+    ax.axvline(median_read, color='red', linestyle='--', linewidth=1.5,
+               label=f'median = {median_read:.2f} ADU')
+
+    ax.set_ylim(0, 1.02)
+    ax.set_xlabel('Read noise, std(frame_1 - frame_2) / sqrt(2) (ADU)')
+    ax.set_ylabel('Cumulative fraction of pairs')
+    ax.set_title(f'CDF of read noise from {len(sigma_read_array)} pairs of tiles')
+    ax.grid(True, alpha=0.3)
+    ax.legend(loc='lower right')
+    plt.tight_layout()
+
+    if file_name_write is not None:
+        plt.savefig(file_name_write)
+        plt.close()
+    else:
+        plt.show()
 
 
 def find_bad_pixels(cds, n_sigma=5):
@@ -462,7 +567,7 @@ def plot_bad_pixel_map(mask_full, observed_full, n_bad_dict, file_name_write=Non
 def main():
     '''
     Read each tile, flag bad pixels, and write the per-tile plots, the full-detector maps,
-    and the bar plots
+    and the bar plots; then estimate the read noise from pairs of tiles and plot its CDF
 
     INPUTS:
     None
@@ -474,6 +579,10 @@ def main():
     os.makedirs(dir_write, exist_ok=True)
 
     results = {}  # tile name -> dict of results
+
+    # read in dark
+    file_name_dark_abs = (os.path.join('/Users/eckhartspalding/Documents/job_science/postdoc_eth/nice/',
+                        'mct_detector/troubleshooting/baseline_frames_detector_good_cable/CDSReference/20261013150139/Result/CDSResult.fits'))
 
     # full-detector arrays into which the tiles are placed
     mosaic = np.full((n_pix_det, n_pix_det), np.nan)
@@ -504,7 +613,15 @@ def main():
         # flag bad pixels
         frac_bad, mask_bad, sigma_mad = find_bad_pixels(cds, n_sigma=n_sigma_bad)
 
-        results[name] = {'median': np.nanmedian(cds), 'std': np.nanstd(cds),
+        # median and std of the CDS data, using only the good pixels
+        #median_this = np.nanmedian(cds[~mask_bad & np.isfinite(cds)])
+        #std_this = np.nanstd(cds[~mask_bad & np.isfinite(cds)])
+
+        # include bad pixels
+        median_this = np.nanmedian(cds)
+        std_this = np.nanstd(cds)
+
+        results[name] = {'median': median_this, 'std': std_this,
                          'sigma_mad': sigma_mad, 'frac_bad': frac_bad,
                          'n_bad': int(np.sum(mask_bad))}
 
@@ -563,6 +680,16 @@ def main():
         r = results[name]
         print(f'{label_for_tile(name):6s} {r["median"]:10.1f} {r["sigma_mad"]:10.1f} {r["std"]:10.1f} '
               f'{r["n_bad"]:6d} {r["frac_bad"]:.5f}')
+
+    # --- read noise from differences of pairs of tiles ---
+    print(f'\nRead noise from {n_pairs_read_noise} pairs of tiles:')
+    sigma_read_array, pair_names = find_read_noise(n_pairs_read_noise, seed=seed_read_noise)
+    print(f'Read noise: median = {np.median(sigma_read_array):.2f} ADU, '
+          f'mean = {np.mean(sigma_read_array):.2f} ADU, '
+          f'std across pairs = {np.std(sigma_read_array):.2f} ADU '
+          f'({len(sigma_read_array)} pairs)')
+    plot_read_noise_cdf(sigma_read_array,
+                        file_name_write=os.path.join(dir_write, 'read_noise_cdf.png'))
 
 
 if __name__ == '__main__':
