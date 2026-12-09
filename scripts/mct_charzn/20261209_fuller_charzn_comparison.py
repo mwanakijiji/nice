@@ -1,0 +1,37 @@
+'''
+Fuller characterization of the MCT detector (from dev_notebooks/fuller_charzn_comparison_old.ipynb)
+
+Each test lives in its own standalone module in modules/charzn_*.py, with its input files set there.
+Switch tests on/off below; any combination works.
+'''
+
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'modules'))
+
+import charzn_bad_pix
+import charzn_best_region
+import charzn_integration_times
+import charzn_read_noise
+from charzn_utils import DEFAULT_OUT_DIR
+
+# --- choose what to run ---
+RUN_BAD_PIX = True             # bad pixel masks, 2020 vs. 2026
+RUN_BEST_REGION = True         # best 200x200 region for spectra, and bad pix in a 150x5 footprint
+RUN_INTEGRATION_TIMES = True   # integration time vs. subarray size
+RUN_READ_NOISE = True          # read noise from one CDS frame
+
+SHOW_PLOTS = False             # also show plots interactively (they are always saved)
+OUT_DIR = DEFAULT_OUT_DIR      # scripts/mct_charzn/output_20261209_fuller_charzn
+
+
+if __name__ == '__main__':
+    if RUN_BAD_PIX:
+        charzn_bad_pix.run(OUT_DIR, show=SHOW_PLOTS)
+    if RUN_BEST_REGION:
+        charzn_best_region.run(OUT_DIR, show=SHOW_PLOTS)
+    if RUN_INTEGRATION_TIMES:
+        charzn_integration_times.run(OUT_DIR, show=SHOW_PLOTS)
+    if RUN_READ_NOISE:
+        charzn_read_noise.run(OUT_DIR, show=SHOW_PLOTS)

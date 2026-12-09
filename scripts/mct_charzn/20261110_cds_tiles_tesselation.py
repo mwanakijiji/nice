@@ -5,7 +5,8 @@
 #   2.) a map of the full detector showing where each tile is (red borders)
 #   3.) a map of the full detector showing the bad pixels in red, with the number per tile
 #   4.) bar plots of the median CDS along the horizontal and vertical strips
-#   5.) an estimate of the read noise from differences of pairs of tiles, and its CDF
+#   5.) an estimate of the read noise from differences of pairs of tiles, and its CDF, with the
+#       steps in the CDF attributed to the tiles that cause them
 #
 # Tile coordinates are from the 'MCT Subarray Tiles' sheet; directory names are from log_20261110.txt
 #
@@ -48,6 +49,10 @@ n_sigma_bad = 5
 # for choosing them (so the result is reproducible)
 n_pairs_read_noise = 'all'
 seed_read_noise = 0
+
+# a tile counts as an outlier in the read noise if the median over all the pairs it is in is
+# more than this factor times the median over all pairs
+factor_outlier_read_noise = 1.5
 
 # --- tile definitions ---
 # tiles[name] = (subdir, x_start, x_stop, y_start, y_stop); coordinates are inclusive, from the
@@ -131,6 +136,7 @@ def find_read_noise(N_pairs, seed=0):
         return cache[name]
 
     sigma_read_array = []
+    pair_names_used = []
     for name_1, name_2 in pair_names:
         frame_1, mask_1 = get_tile(name_1)
         frame_2, mask_2 = get_tile(name_2)
@@ -145,41 +151,120 @@ def find_read_noise(N_pairs, seed=0):
 
         sigma_read = np.std(diff) / np.sqrt(2)
         sigma_read_array.append(sigma_read)
+        pair_names_used.append((name_1, name_2))
         print(f'  pair ({label_for_tile(name_1)}, {label_for_tile(name_2)}): '
               f'{np.sum(good)} good pix, sigma_read = {sigma_read:.2f} ADU')
 
-    return np.array(sigma_read_array), pair_names
+    # pair_names_used stays aligned with sigma_read_array even if a pair was skipped
+    return np.array(sigma_read_array), pair_names_used
 
 
-def plot_read_noise_cdf(sigma_read_array, file_name_write=None):
+def attribute_read_noise_steps(sigma_read_array, pair_names, factor_outlier=1.5):
+    '''
+    Find the tiles that cause the steps in the read noise CDF.
+
+    A tile whose own pixel-to-pixel spread is much larger than the others dominates every
+    pair it is in, so all of its pairs land at about the same value and make one step in
+    the CDF (of height ~ (number of tiles - 1) / number of pairs). This takes the median of
+    the read noise over all the pairs each tile is in, flags tiles whose median is more than
+    factor_outlier times the median over all pairs, and assigns each pair to the outlier tile
+    that dominates it (pairs of two outlier tiles get both names).
+
+    INPUTS:
+    sigma_read_array (ndarray[float]): read noise (ADU) from each pair
+    pair_names (list[tuple[str, str]]): the tile names of each pair, in the same order
+    factor_outlier (float): threshold for a tile to count as an outlier
+
+    OUTPUTS:
+    pair_labels (list[str or None]): for each pair, the outlier tile(s) responsible for it,
+        or None if neither tile is an outlier
+    outlier_tiles (list[str]): outlier tile names, from highest to lowest per-tile median
+    '''
+
+    median_all = np.median(sigma_read_array)
+
+    # read noise values of all the pairs each tile is in
+    vals_per_tile = {name: [] for name in tiles}
+    for val, (name_1, name_2) in zip(sigma_read_array, pair_names):
+        vals_per_tile[name_1].append(val)
+        vals_per_tile[name_2].append(val)
+    median_per_tile = {name: np.median(v) for name, v in vals_per_tile.items() if len(v) > 0}
+
+    outlier_tiles = sorted([n for n, m in median_per_tile.items() if m > factor_outlier * median_all],
+                           key=lambda n: median_per_tile[n], reverse=True)
+
+    print(f'\nPer-tile median of read noise over the pairs each tile is in '
+          f'(median over all pairs = {median_all:.1f} ADU; outliers > {factor_outlier} x that):')
+    for name in sorted(median_per_tile, key=lambda n: median_per_tile[n], reverse=True):
+        flag = '  <-- outlier' if name in outlier_tiles else ''
+        print(f'  {label_for_tile(name):6s} {median_per_tile[name]:9.1f} ADU{flag}')
+
+    # assign each pair to the outlier tile(s) in it
+    pair_labels = []
+    for name_1, name_2 in pair_names:
+        in_pair = [n for n in (name_1, name_2) if n in outlier_tiles]
+        if len(in_pair) == 0:
+            pair_labels.append(None)
+        elif len(in_pair) == 1:
+            pair_labels.append(label_for_tile(in_pair[0]))
+        else:
+            pair_labels.append(' + '.join(label_for_tile(n) for n in in_pair))
+
+    # summary of each step: which tile(s), how many pairs, and where they sit in read noise
+    print('\nSteps in the read noise CDF, by the tile(s) causing them:')
+    labels_unique = sorted(set(l for l in pair_labels if l is not None),
+                           key=lambda l: np.median([v for v, pl in zip(sigma_read_array, pair_labels) if pl == l]))
+    for label in labels_unique:
+        vals = np.array([v for v, pl in zip(sigma_read_array, pair_labels) if pl == label])
+        print(f'  {label:14s} {len(vals):4d} pairs, read noise {np.min(vals):8.1f} - {np.max(vals):8.1f} ADU '
+              f'(median {np.median(vals):.1f})')
+
+    return pair_labels, outlier_tiles
+
+
+def plot_read_noise_cdf(sigma_read_array, file_name_write=None, pair_labels=None):
     '''
     Plot the empirical cumulative distribution function of the read noise values from the
-    pairs of tiles, with a vertical line at the median
+    pairs of tiles, with a vertical line at the median. If pair_labels is given, the pairs
+    involving each outlier tile are overplotted in their own color.
 
     INPUTS:
     sigma_read_array (ndarray[float]): read noise (ADU) from each pair of tiles
     file_name_write (str or None): file to write the plot to; the plot is displayed if None
+    pair_labels (list[str or None] or None): for each pair, the outlier tile(s) responsible
+        for it, or None (from attribute_read_noise_steps)
 
     OUTPUTS:
     None (saves a plot, or displays it if file_name_write is None)
     '''
 
     # empirical CDF: fraction of pairs with read noise <= each sorted value
-    x_sorted = np.sort(sigma_read_array)
+    idx_sort = np.argsort(sigma_read_array)
+    x_sorted = np.asarray(sigma_read_array)[idx_sort]
     cdf = np.arange(1, len(x_sorted) + 1) / len(x_sorted)
     median_read = np.median(sigma_read_array)
 
-    fig, ax = plt.subplots(figsize=(8, 5))
+    fig, ax = plt.subplots(figsize=(9, 5.5))
     ax.step(x_sorted, cdf, where='post', color='tab:blue', linewidth=2)
     ax.axvline(median_read, color='red', linestyle='--', linewidth=1.5,
                label=f'median = {median_read:.2f} ADU')
+
+    # color the points of each step by the tile(s) responsible for it
+    if pair_labels is not None:
+        labels_sorted = [pair_labels[i] for i in idx_sort]
+        labels_unique = [l for l in dict.fromkeys(labels_sorted) if l is not None]
+        colors = plt.get_cmap('tab10')
+        for i_label, label in enumerate(labels_unique):
+            sel = np.array([l == label for l in labels_sorted])
+            ax.scatter(x_sorted[sel], cdf[sel], s=12, color=colors(i_label % 10), zorder=3,
+                       label=f'{label} ({np.sum(sel)} pairs)')
 
     ax.set_ylim(0, 1.02)
     ax.set_xlabel('Read noise, std(frame_1 - frame_2) / sqrt(2) (ADU)')
     ax.set_ylabel('Cumulative fraction of pairs')
     ax.set_title(f'CDF of read noise from {len(sigma_read_array)} pairs of tiles')
     ax.grid(True, alpha=0.3)
-    ax.legend(loc='lower right')
+    ax.legend(loc='lower right', fontsize=8)
     plt.tight_layout()
 
     if file_name_write is not None:
@@ -567,7 +652,8 @@ def plot_bad_pixel_map(mask_full, observed_full, n_bad_dict, file_name_write=Non
 def main():
     '''
     Read each tile, flag bad pixels, and write the per-tile plots, the full-detector maps,
-    and the bar plots; then estimate the read noise from pairs of tiles and plot its CDF
+    and the bar plots; then estimate the read noise from pairs of tiles, find which tiles
+    cause the steps in its CDF, and plot the CDF
 
     INPUTS:
     None
@@ -688,7 +774,11 @@ def main():
           f'mean = {np.mean(sigma_read_array):.2f} ADU, '
           f'std across pairs = {np.std(sigma_read_array):.2f} ADU '
           f'({len(sigma_read_array)} pairs)')
-    plot_read_noise_cdf(sigma_read_array,
+
+    # which tiles cause the steps in the CDF
+    pair_labels, outlier_tiles = attribute_read_noise_steps(sigma_read_array, pair_names,
+                                                            factor_outlier=factor_outlier_read_noise)
+    plot_read_noise_cdf(sigma_read_array, pair_labels=pair_labels,
                         file_name_write=os.path.join(dir_write, 'read_noise_cdf.png'))
 
 
