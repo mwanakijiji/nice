@@ -12,7 +12,7 @@ import os
 import numpy as np
 import matplotlib.pyplot as plt
 from matplotlib.patches import Rectangle
-from matplotlib.ticker import FormatStrFormatter
+from matplotlib.ticker import FormatStrFormatter, NullFormatter
 from astropy.stats import sigma_clipped_stats
 
 from bad_pix import find_reads, read_frame, make_bad_pixel_mask_from_dir
@@ -48,15 +48,15 @@ FRAME_TIME = 1.47528       # s between reads (FRMTIME in the headers)
 DIR_MCT = '/Users/eckhartspalding/Documents/job_science/postdoc_eth/nice/mct_detector'
 RAMPS_BLOCKS = [
     # (label, directory)
-    ('20261125071904, 50 reads, 88 K', os.path.join(DIR_MCT, 'troubleshooting', '20261125071904')),
-    ('20261202093647, 20 reads, 88.5 K', os.path.join(DATA_ROOT_MULTI, 'UpTheRamp', '20261202093647')),
+    ('20261125071904, 50 reads, ~89 K', os.path.join(DIR_MCT, 'troubleshooting', '20261125071904')),
+    ('20261202093647, 20 reads, ~89 K', os.path.join(DATA_ROOT_MULTI, 'UpTheRamp', '20261202093647')),
     ('20261202100309, 20 reads, ~89 K', os.path.join(DATA_ROOT_MULTI, 'UpTheRamp', '20261202100309')),
-    ('20261210141828, 10 reads, 88.8 K', os.path.join(DIR_MCT, 'data', '20261210_dark_current', '20261210141828')),
-    ('20261211064551, 10 reads, 100 K', os.path.join(DIR_MCT, 'data', '20261210_dark_current', '20261211064551')),
-    ('20261211114443, 10 reads, 110 K', os.path.join(DIR_MCT, 'data', '20261210_dark_current', '20261211114443')),
-    ('20261214115931, 10 reads, 120 K', os.path.join(DIR_MCT, 'data', '20261210_dark_current', '20261214115931')),
+    ('20261210141828, 10 reads, ~89 K', os.path.join(DIR_MCT, 'data', '20261210_dark_current', '20261210141828')),
+    ('20261211064551, 10 reads, ~100 K', os.path.join(DIR_MCT, 'data', '20261210_dark_current', '20261211064551')),
+    ('20261211114443, 10 reads, ~105 K', os.path.join(DIR_MCT, 'data', '20261210_dark_current', '20261211114443')),
+    ('20261214115931, 10 reads, ~115 K', os.path.join(DIR_MCT, 'data', '20261210_dark_current', '20261214115931')),
 ]
-N_BLOCK_LIST = [1, 2, 4, 8, 16]   # block sizes (reads per fit); n = 1 is the raw read
+N_BLOCK_LIST = list(range(1, 26))   # block sizes (reads per fit); n = 1 is the raw read; n > N_reads // 2 is skipped per ramp
 
 
 def ref_pixel_residuals(frame, n_ref, ch_width):
@@ -289,14 +289,22 @@ def run_ramp_blocks(out_dir, show=False, ramps=RAMPS_BLOCKS, n_block_list=N_BLOC
     noise is that of the reference pixels (no photo-signal), after subtracting the median of each
     channel/strip as in ref_pixel_residuals(). All blocks of a ramp follow the same reset, so
     reset (kTC) noise cancels, also at n = 1; saturation of the active area doesn't matter.
+    n runs over all integers in n_block_list up to N_reads // 2 for each ramp (at least 2 blocks
+    are needed for one pair).
 
     Per n, the values of all neighboring-block pairs are combined by their median. Two noise
     statistics are given: 1.4826*MAD (robust, but in steps, because the data are whole ADU) and
     the 5-sigma-clipped standard deviation (plotted).
 
-    Expected trends, with sigma_1 = the n = 1 value of the same ramp (see run_multi()):
-      dashed, sigma_1/sqrt(n): averaging n independent reads (Fowler-like)
-      dotted, sigma_1*sqrt(12/(n(n^2-1))): least-squares slope over n reads (ADU per read)
+    In the plot, only the slopes (n >= 2, ADU per read) are shown. n = 1 (a single raw read, ADU)
+    is a different quantity; it is still computed and printed in the table. Points are
+    annotated with the number of block pairs they are the median of, wherever that number
+    changes along a ramp's curve.
+
+    Expected trend for a least-squares slope over n reads with independent noise sigma_1 per read:
+    sigma_1*sqrt(12/(n(n^2-1))) (ADU per read), which is sqrt(2)*sigma_1 at n = 2. The dotted curves
+    are anchored on each ramp's own n = 2 point, i.e. sigma_slope(2)*sqrt(6/(n(n^2-1))), so only
+    n >= 3 tests them.
 
     INPUTS:
     out_dir (str): directory to write the plot to
@@ -346,42 +354,55 @@ def run_ramp_blocks(out_dir, show=False, ramps=RAMPS_BLOCKS, n_block_list=N_BLOC
         print(f'{r["label"]:36s} {r["n"]:3d} {r["n_pairs"]:5d} {r["sigma_mad"]:11.2f} {r["sigma_clip"]:12.2f} '
               f'{min(r["sigma_clip_all"]):8.2f}-{max(r["sigma_clip_all"]):<8.2f}')
 
-    # --- plot ---
+    # --- plot (slopes only, n >= 2) ---
     fig, ax = plt.subplots(figsize=(11, 7))
     colors = plt.cm.tab10(np.arange(len(ramps)) % 10)
     n_max = max(r['n'] for r in rows)
-    n_grid = np.logspace(0, np.log10(n_max * 1.2), 200)
-    n_grid_slope = n_grid[n_grid >= 2]
+    n_grid_slope = np.logspace(np.log10(2), np.log10(n_max * 1.2), 200)
     for (label, _), color in zip(ramps, colors):
         rr = [r for r in rows if r['label'] == label]
         if not rr:
             continue
-        ns = np.array([r['n'] for r in rr])
-        ax.errorbar(ns, [r['sigma_clip'] for r in rr],
-                    yerr=[[r['sigma_clip'] - min(r['sigma_clip_all']) for r in rr],
-                          [max(r['sigma_clip_all']) - r['sigma_clip'] for r in rr]],
-                    fmt='o-', color=color, linewidth=0.8, capsize=3, label=label)
-        sigma_1 = [r['sigma_clip'] for r in rr if r['n'] == 1]
-        if sigma_1:
-            ax.plot(n_grid, sigma_1[0] / np.sqrt(n_grid), '--', color=color, linewidth=0.8, alpha=0.6)
-            ax.plot(n_grid_slope, sigma_1[0] * np.sqrt(12. / (n_grid_slope * (n_grid_slope ** 2 - 1))),
+        # n >= 2: least-squares slopes (ADU per read), connected
+        rs = [r for r in rr if r['n'] >= 2]
+        if rs:
+            ax.errorbar([r['n'] for r in rs], [r['sigma_clip'] for r in rs],
+                        yerr=[[r['sigma_clip'] - min(r['sigma_clip_all']) for r in rs],
+                              [max(r['sigma_clip_all']) - r['sigma_clip'] for r in rs]],
+                        fmt='o-', color=color, linewidth=0.8, capsize=3, label=label)
+        # expected curve for white noise, anchored on this ramp's n = 2 point
+        sigma_2 = [r['sigma_clip'] for r in rr if r['n'] == 2]
+        if sigma_2:
+            ax.plot(n_grid_slope,
+                    sigma_2[0] * np.sqrt(6. / (n_grid_slope * (n_grid_slope ** 2 - 1))),
                     ':', color=color, linewidth=1.2, alpha=0.6)
-    ax.plot([], [], 'k--', linewidth=0.8, label='sigma_1/sqrt(n): averaging n reads')
-    ax.plot([], [], 'k:', linewidth=1.2, label='sigma_1*sqrt(12/(n(n^2-1))): least-squares slope')
+        # number of block pairs behind each point (only where it changes): small, above right
+        prev = None
+        for r in rs:
+            if r['n_pairs'] == prev:
+                continue
+            prev = r['n_pairs']
+            ax.annotate(str(r['n_pairs']), (r['n'], r['sigma_clip']), textcoords='offset points',
+                        xytext=(4, 4), ha='left', va='bottom', fontsize=6, color=color)
+    ax.plot([], [], 'k:', linewidth=1.2, label='Expected least-squares slope') # sigma_2*sqrt(6/(n(n^2-1)))
     ax.set_xscale('log')
     ax.set_yscale('log')
-    ax.set_xticks(n_block_list)
-    ax.set_xticklabels([str(v) for v in n_block_list])
-    ax.set_xlabel('n = number of reads per fit (n = 1: single raw read)')
-    ax.set_ylabel('reference-pixel noise of one block (ADU for n = 1; ADU per read for slopes)')
+    n_ticks = [v for v in [2, 3, 4, 5, 6, 8, 10, 15, 20, 25] if v <= n_max]
+    ax.set_xticks(n_ticks)
+    ax.set_xticklabels([str(v) for v in n_ticks])
+    ax.xaxis.set_minor_formatter(NullFormatter())
+    ax.set_xlabel('Number of reads per fit (in same ramp)')
+    ax.set_ylabel('Read noise (ADU per readout)')
     # plain decimals instead of powers of 10 on the log axis (major and minor ticks)
     ax.yaxis.set_major_formatter(FormatStrFormatter('%.1f'))
     ax.yaxis.set_minor_formatter(FormatStrFormatter('%.1f'))
     ax.set_title('Read noise from reference pixels: neighboring blocks of n reads within one ramp, '
                  'differenced, / sqrt(2)\n'
-                 'points: median over block pairs of the 5-sigma-clipped std (bars: min-max); '
+                 'points: median over block pairs of the 5-sigma-clipped std (bars: min-max; '
+                 'small numbers: number of pairs); '
                  f'reads {FRAME_TIME:.3f} s apart, preamp gain 8\n'
-                 'curves anchored on each ramp\'s own n = 1 value', fontsize=10)
+                 'dotted curves: expected for white noise, anchored on each ramp\'s own n = 2 point',
+                 fontsize=10)
     ax.legend(fontsize=8)
     fig.tight_layout()
     save_or_show(fig, out_dir, 'read_noise_ramp_blocks.png', show=show)
