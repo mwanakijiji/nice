@@ -209,7 +209,7 @@ def plot_best_region(mask, region, file_name_write, title_plot=None, grid_max=GR
     panel_w, panel_h = panel_in / fig_w, panel_in / fig_h
     panel_bottom = 0.07
     left_mask, left_density, left_blowup = 0.04, 0.33, 0.73
-    cbar_left, cbar_w = left_density + panel_w + 0.04, 0.01
+    cbar_left, cbar_w = left_density + panel_w + 0.008, 0.01
 
     fig = plt.figure(figsize=(fig_w, fig_h))
     ax_mask = fig.add_axes([left_mask, panel_bottom, panel_w, panel_h])
@@ -234,15 +234,22 @@ def plot_best_region(mask, region, file_name_write, title_plot=None, grid_max=GR
                       fontsize=10)
 
     # --- 2.) density map, percentage of the region's pixels that are bad vs. position of the
-    # region's lower-left corner ---
+    # region's center ---
     pct_map = pct(counts, n_pix_region)
-    # aspect='auto' so the map fills its panel exactly, like the colorbar beside it
+    # each map value is plotted at the center of its box (not its lower-left corner), so the
+    # map lines up with the mask: element [j, i] (box with lower-left pixel (y=j, x=i)) goes
+    # at (x = i + off_x, y = j + off_y)
+    off_y, off_x = (size_y - 1) / 2., (size_x - 1) / 2.
+    x_map = np.arange(counts.shape[1]) + off_x
+    y_map = np.arange(counts.shape[0]) + off_y
+    # aspect='auto' so the panel keeps the same square shape as the others
     im = ax_density.imshow(pct_map, origin='lower', interpolation='nearest', cmap='viridis',
-                           aspect='auto')
+                           aspect='auto',
+                           extent=(x_map[0] - 0.5, x_map[-1] + 0.5, y_map[0] - 0.5, y_map[-1] + 0.5))
     n_min, n_med, n_max = counts.min(), np.median(counts), counts.max()
     p_min, p_max = pct(n_min, n_pix_region), pct(n_max, n_pix_region)
-    # white contours in percent (contour() puts array element [j, i] at (x=i, y=j), matching
-    # the imshow pixel centers): dashed every 1% up to pct_dashed_max, solid every
+    # white contours in percent (at the same box-center coordinates as the map): dashed
+    # every 1% up to pct_dashed_max, solid every
     # pct_solid_step above it; only levels strictly inside the map's range are drawn
     levels_dashed = np.arange(0., pct_dashed_max + 0.5, 1.)
     levels_solid = np.arange(pct_dashed_max + pct_solid_step, 100. + 0.5 * pct_solid_step,
@@ -250,25 +257,31 @@ def plot_best_region(mask, region, file_name_write, title_plot=None, grid_max=GR
     levels_dashed = levels_dashed[(levels_dashed > p_min) & (levels_dashed < p_max)]
     levels_solid = levels_solid[(levels_solid > p_min) & (levels_solid < p_max)]
     if len(levels_dashed) > 0:
-        cs_dashed = ax_density.contour(pct_map, levels=levels_dashed, colors='white',
+        cs_dashed = ax_density.contour(x_map, y_map, pct_map, levels=levels_dashed, colors='white',
                                        linewidths=0.8, linestyles='dashed')
-        ax_density.clabel(cs_dashed, fmt=lambda v: f'{v:.0f}%', fontsize=8, colors='white')
+        ax_density.clabel(cs_dashed, fmt=lambda v: f'{v:.0f}%', fontsize=16, colors='white')
     if len(levels_solid) > 0:
-        cs_solid = ax_density.contour(pct_map, levels=levels_solid, colors='white',
+        cs_solid = ax_density.contour(x_map, y_map, pct_map, levels=levels_solid, colors='white',
                                       linewidths=0.8, linestyles='solid')
-        ax_density.clabel(cs_solid, fmt=lambda v: f'{v:.0f}%', fontsize=8, colors='white')
+        ax_density.clabel(cs_solid, fmt=lambda v: f'{v:.0f}%', fontsize=16, colors='white')
     has_contours = len(levels_dashed) > 0 or len(levels_solid) > 0
-    ax_density.plot(x0, y0, marker='x', color='red', markersize=14, markeredgewidth=3)
-    ax_density.set_xlabel('x0 of region (pix)')
-    ax_density.set_ylabel('y0 of region (pix)')
+    # outline of the best region, in the same pixel coordinates as the mask panel; the map's
+    # minimum is at its center. The axes span the whole mask, like the mask panel; the map
+    # (smaller than the mask by the region size minus 1) leaves a blank border half a box wide
+    ax_density.add_patch(Rectangle((x0 - 0.5, y0 - 0.5), size_x, size_y,
+                                   fill=False, edgecolor='red', linewidth=2))
+    ax_density.set_xlim(-0.5, nx - 0.5)
+    ax_density.set_ylim(-0.5, ny - 0.5)
+    ax_density.set_xlabel('x of box center (pix)')
+    ax_density.set_ylabel('y of box center (pix)')
     ax_density.set_title(f'Bad-pixel density map (% of the {size_y}x{size_x}-pix box that is bad). '
                          f'Assumptions:\n'
                          f'kernel: {size_y}x{size_x}-pix (y, x) box (top-hat, unweighted: each bad pix = 1), '
                          f'stepped by 1 pix\n'
                          f'box kept fully inside the mask (no edge padding), so map is '
                          f'{counts.shape[0]}x{counts.shape[1]} pix;\n'
-                         f'plotted at the box\'s lower-left corner; nonzero or non-finite mask value = bad\n'
-                         f'min {p_min:.3f}% ({n_min} pix, red x), '
+                         f'plotted at the box\'s center; nonzero or non-finite mask value = bad\n'
+                         f'min {p_min:.3f}% ({n_min} pix; best region in red), '
                          f'median {pct(n_med, n_pix_region):.3f}% ({n_med:.0f} pix), '
                          f'max {p_max:.3f}% ({n_max} pix) of box bad'
                          + (f';\nwhite contours in % of box bad: dashed every 1% up to '
@@ -276,17 +289,11 @@ def plot_best_region(mask, region, file_name_write, title_plot=None, grid_max=GR
                             if has_contours else ''),
                          fontsize=10)
     cbar = fig.colorbar(im, cax=cax)
-    cbar.set_label(f'bad pix in {size_y}x{size_x}-pix box (%)')
     # mark the contour levels on the colorbar too
     for level in levels_dashed:
         cbar.ax.axhline(level, color='white', linewidth=0.8, linestyle='dashed')
     for level in levels_solid:
         cbar.ax.axhline(level, color='white', linewidth=0.8)
-    # second colorbar axis in number of bad pixels in the box
-    cbar_num = cbar.ax.secondary_yaxis('left',
-                                       functions=(lambda p: p * n_pix_region / 100.,
-                                                  lambda n: pct(n, n_pix_region)))
-    cbar_num.set_ylabel('bad pix in box (number)')
 
     # --- 3.) blow-up of the best region, in detector coordinates, with a pixel grid ---
     ax_blowup.imshow(rgb[y0:y1, x0:x1], origin='lower', interpolation='nearest',
