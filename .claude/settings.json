@@ -1,0 +1,27 @@
+{
+  "permissions": {
+    "deny": [
+      "Edit(//data/mct_nice_data/H2RG-C001-ASIC-SC2-B-010-JWST/**/*.fits)",
+      "Edit(//data/mct_nice_data/H2RG-C001-ASIC-SC2-B-010-JWST/**/*.FITS)",
+      "Edit(//data/mct_nice_data/H2RG-C001-ASIC-SC2-B-010-JWST/**/*.fit)",
+      "Edit(//data/mct_nice_data/H2RG-C001-ASIC-SC2-B-010-JWST/**/*.FIT)",
+      "Edit(//data/mct_nice_data/H2RG-C001-ASIC-SC2-B-010-JWST/**/log_*)",
+      "Bash(rm *H2RG-C001-ASIC-SC2-B-010-JWST*)",
+      "Bash(mv *H2RG-C001-ASIC-SC2-B-010-JWST*)",
+      "Bash(cp *H2RG-C001-ASIC-SC2-B-010-JWST*)",
+      "Bash(rsync *H2RG-C001-ASIC-SC2-B-010-JWST*)",
+      "Bash(sed -i*H2RG-C001-ASIC-SC2-B-010-JWST*)",
+      "Bash(truncate *H2RG-C001-ASIC-SC2-B-010-JWST*)",
+      "Bash(shred *H2RG-C001-ASIC-SC2-B-010-JWST*)",
+      "Bash(chmod *H2RG-C001-ASIC-SC2-B-010-JWST*)",
+      "Bash(chown *H2RG-C001-ASIC-SC2-B-010-JWST*)",
+      "Bash(touch *H2RG-C001-ASIC-SC2-B-010-JWST*)",
+      "Bash(tee *H2RG-C001-ASIC-SC2-B-010-JWST*)",
+      "Bash(dd *H2RG-C001-ASIC-SC2-B-010-JWST*)",
+      "Bash(ln *H2RG-C001-ASIC-SC2-B-010-JWST*)",
+      "Bash(find *H2RG-C001-ASIC-SC2-B-010-JWST* -delete*)",
+      "Bash(find *H2RG-C001-ASIC-SC2-B-010-JWST* -exec*)",
+      "Bash(*>*H2RG-C001-ASIC-SC2-B-010-JWST*)"
+    ]
+  }
+}
