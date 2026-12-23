@@ -12,7 +12,7 @@ import os
 import numpy as np
 import matplotlib.pyplot as plt
 from matplotlib.patches import Rectangle
-from matplotlib.ticker import FormatStrFormatter, NullFormatter
+from matplotlib.ticker import FuncFormatter, NullFormatter
 from astropy.stats import sigma_clipped_stats
 
 from bad_pix import find_reads, read_frame, make_bad_pixel_mask_from_dir
@@ -28,29 +28,17 @@ BLOCK_SIZE = 2048          # for the bad pixel mask
 REGION_SIZE = (200, 200)   # (y, x) pix, for the best region
 N_REF = 4                  # H2RG reference pixels: 4 rows/cols on each edge
 CH_WIDTH = 64              # columns per output channel (32 outputs)
-
-# --- inputs for run_multi(): back-to-back exposures of 2026-12-02 ---
-DATA_ROOT_MULTI = ('/Users/eckhartspalding/Documents/job_science/postdoc_eth/nice/mct_detector/data/'
-                   '20261202_fuller_characterization')
-DIR_CDS_MULTI = os.path.join(DATA_ROOT_MULTI, 'CDSReference', '20261202094233')
-# number of reads N in the exposure -> directory
-DIRS_RAMP = {1: os.path.join(DATA_ROOT_MULTI, 'UpTheRamp', '20261202094328'),
-             2: os.path.join(DATA_ROOT_MULTI, 'UpTheRamp', '20261202094452'),
-             4: os.path.join(DATA_ROOT_MULTI, 'UpTheRamp', '20261202094553'),
-             8: os.path.join(DATA_ROOT_MULTI, 'UpTheRamp', '20261202094642'),
-             16: os.path.join(DATA_ROOT_MULTI, 'UpTheRamp', '20261202094740')}
-N_FIT_LIST = [2, 4, 8]     # numbers of reads to fit ramps to
-SAT_MEDIAN = 20000.        # ADU; a comparison is dropped if any frame in it has an active-area median above this
 FRAME_TIME = 1.47528       # s between reads (FRMTIME in the headers)
 
 # --- inputs for run_ramp_blocks(): full-frame ramps taken after the 2026-11-25 electrical fix
 # (only full frames have reference pixels; windowed frames don't) ---
 DIR_MCT = '/Users/eckhartspalding/Documents/job_science/postdoc_eth/nice/mct_detector'
+DATA_ROOT_20261202 = os.path.join(DIR_MCT, 'data', '20261202_fuller_characterization')
 RAMPS_BLOCKS = [
     # (label, directory)
     ('20261125071904, 50 reads, ~89 K', os.path.join(DIR_MCT, 'troubleshooting', '20261125071904')),
-    ('20261202093647, 20 reads, ~89 K', os.path.join(DATA_ROOT_MULTI, 'UpTheRamp', '20261202093647')),
-    ('20261202100309, 20 reads, ~89 K', os.path.join(DATA_ROOT_MULTI, 'UpTheRamp', '20261202100309')),
+    ('20261202093647, 20 reads, ~89 K', os.path.join(DATA_ROOT_20261202, 'UpTheRamp', '20261202093647')),
+    ('20261202100309, 20 reads, ~89 K', os.path.join(DATA_ROOT_20261202, 'UpTheRamp', '20261202100309')),
     ('20261210141828, 10 reads, ~89 K', os.path.join(DIR_MCT, 'data', '20261210_dark_current', '20261210141828')),
     ('20261211064551, 10 reads, ~100 K', os.path.join(DIR_MCT, 'data', '20261210_dark_current', '20261211064551')),
     ('20261211114443, 10 reads, ~105 K', os.path.join(DIR_MCT, 'data', '20261210_dark_current', '20261211114443')),
@@ -100,13 +88,6 @@ def ref_index_groups(shape, n_ref, ch_width):
     return groups
 
 
-def read_file(data_dir, i_read):
-    '''
-    Path of read number i_read (1-based) of ramp 1 in data_dir
-    '''
-    return os.path.join(data_dir, f'H2RG_R01_M01_N{i_read:02d}.fits')
-
-
 def ramp_slope(frames):
     '''
     Least-squares slope, pixel by pixel, of n equally spaced reads
@@ -124,158 +105,6 @@ def ramp_slope(frames):
     for t_i, f in zip(t, frames):
         num += t_i * f
     return num / np.sum(t ** 2)
-
-
-def noise_of_diff(a, b, n_ref, ch_width):
-    '''
-    Noise of (a - b) / sqrt(2), i.e. of one of the two (equally noisy) frames
-
-    INPUTS:
-    a, b (ndarray): frames to compare
-    n_ref, ch_width: as in ref_pixel_residuals()
-
-    OUTPUTS:
-    (sigma_ref, sigma_active) (float, float): robust sigma (1.4826*MAD) of the reference pixels
-        (medians subtracted per strip/channel) and of the active area (all pixels, bad ones
-        included), in the units of a and b
-    '''
-    d = (a - b) / np.sqrt(2)
-    sigma_ref = robust_std(ref_pixel_residuals(d, n_ref=n_ref, ch_width=ch_width))
-    sigma_active = robust_std(d[n_ref:-n_ref, n_ref:-n_ref])
-    return sigma_ref, sigma_active
-
-
-def run_multi(out_dir, show=False, dir_cds=DIR_CDS_MULTI, dirs_ramp=DIRS_RAMP, n_fit_list=N_FIT_LIST,
-              sat_median=SAT_MEDIAN, n_ref=N_REF, ch_width=CH_WIDTH):
-    '''
-    Read noise vs. the number of reads n that a ramp is fit to, from differences between
-    separate exposures (which removes the fixed pattern: bias, dark, illumination).
-
-      n = 1: read 1 of the CDS exposure minus read 1 of each ramp exposure, / sqrt(2)
-      n = 2, 4, 8: least-squares slope (ADU per read) over reads 1..n of each exposure with
-        N >= n reads; slope of the N = n exposure minus slope of each exposure with N > n, / sqrt(2)
-
-    A comparison is dropped if any frame in it (either exposure) has an active-area median
-    above sat_median (saturation).
-
-    Each value is given separately for the reference pixels (no photo-signal: closest to pure
-    read noise) and for the active area (also contains photon noise and reset noise).
-
-    Expected trends, with sigma_1 = noise of one read (median of the n = 1 values):
-      dashed, sigma_1 / sqrt(n): averaging n reads with independent noise gives sigma_1/sqrt(n)
-        (Fowler-like sampling). It is also the trend at large n of the noise of the signal
-        accumulated over the fitted ramp, slope noise x (n - 1) reads -> sqrt(12/n) sigma_1.
-      dotted, sigma_1 * sqrt(12 / (n (n^2 - 1))): the exact noise of a least-squares slope over n
-        reads with independent noise sigma_1 each. It falls faster than 1/sqrt(n), because more
-        reads also lengthen the lever arm (sum of (t - tbar)^2 grows as n^3). At n = 2 it is
-        sqrt(2) sigma_1, since the slope is then read 2 - read 1.
-      The measured slope values should follow the dotted curve where read noise dominates.
-
-    INPUTS:
-    out_dir (str): directory to write the plot to
-    show (bool): also show the plot
-    dir_cds (str): directory of the CDS exposure
-    dirs_ramp (dict[int, str]): number of reads N -> directory of that exposure
-    n_fit_list (list[int]): numbers of reads to fit ramps to
-    sat_median (float): saturation threshold on the active-area median of each frame (ADU)
-    n_ref, ch_width: as in run()
-
-    OUTPUTS:
-    (list[dict]): one per comparison: 'n', 'label', 'sigma_ref', 'sigma_active' (ADU for n = 1,
-        ADU per read for slopes; nan if dropped), 'dropped' (bool), 'max_median' (ADU)
-    '''
-    print('\n=== Read noise vs. number of reads fitted ===')
-
-    cache = {}
-
-    def get(path):
-        if path not in cache:
-            cache[path] = read_frame(path)
-        return cache[path]
-
-    def active_median(path):
-        return float(np.median(get(path)[n_ref:-n_ref, n_ref:-n_ref]))
-
-    rows = []
-
-    def add(n, label, frame_a, frame_b, paths):
-        max_med = max(active_median(p) for p in paths)
-        dropped = max_med > sat_median
-        if dropped:
-            s_ref, s_act = np.nan, np.nan
-        else:
-            s_ref, s_act = noise_of_diff(frame_a, frame_b, n_ref=n_ref, ch_width=ch_width)
-        rows.append({'n': n, 'label': label, 'sigma_ref': s_ref, 'sigma_active': s_act,
-                     'dropped': dropped, 'max_median': max_med})
-
-    # --- n = 1: raw read 1, CDS exposure vs. each ramp exposure ---
-    p_cds = read_file(dir_cds, 1)
-    for n_reads, d in sorted(dirs_ramp.items()):
-        p = read_file(d, 1)
-        add(1, f'CDS vs N={n_reads}', get(p_cds), get(p), [p_cds, p])
-
-    # --- n = 2, 4, 8: slopes over reads 1..n ---
-    for n in n_fit_list:
-        if n not in dirs_ramp:
-            print(f'  no exposure with N = {n} reads; skipping n = {n}')
-            continue
-        paths_ref = [read_file(dirs_ramp[n], i) for i in range(1, n + 1)]
-        slope_ref = None
-        for n_reads, d in sorted(dirs_ramp.items()):
-            if n_reads <= n:
-                continue
-            paths = [read_file(d, i) for i in range(1, n + 1)]
-            if slope_ref is None:
-                slope_ref = ramp_slope([get(p) for p in paths_ref])
-            add(n, f'N={n} vs N={n_reads}', slope_ref, ramp_slope([get(p) for p in paths]),
-                paths_ref + paths)
-
-    # --- table ---
-    print(f'{"n fit":>5s}  {"comparison":18s} {"sigma ref":>10s} {"sigma active":>13s} '
-          f'{"max median":>11s}   (units: ADU for n = 1, ADU/read for slopes)')
-    for r in rows:
-        note = f'  DROPPED (median > {sat_median:.0f} ADU)' if r['dropped'] else ''
-        print(f'{r["n"]:5d}  {r["label"]:18s} {r["sigma_ref"]:10.2f} {r["sigma_active"]:13.2f} '
-              f'{r["max_median"]:11.0f}{note}')
-
-    # --- plot ---
-    fig, ax = plt.subplots(figsize=(11, 7))
-    n_grid = np.logspace(0, np.log10(max([1] + list(n_fit_list)) * 1.3), 200)
-    n_grid_slope = n_grid[n_grid >= 2]
-    for key, name, color, dx in [('sigma_ref', 'reference pixels', 'tab:blue', 0.97),
-                                  ('sigma_active', 'active area', 'tab:orange', 1.03)]:
-        kept = [r for r in rows if not r['dropped']]
-        sigma_1 = np.median([r[key] for r in kept if r['n'] == 1])
-        ax.plot([r['n'] * dx for r in kept], [r[key] for r in kept], 'o', color=color,
-                label=f'{name} (sigma_1 = {sigma_1:.2f} ADU)')
-        for r in kept:
-            if r['n'] > 1:
-                ax.annotate(r['label'], (r['n'] * dx, r[key]), textcoords='offset points',
-                            xytext=(6 if dx > 1 else -6, 0), ha='left' if dx > 1 else 'right',
-                            va='center', fontsize=7, color=color)
-        ax.plot(n_grid, sigma_1 / np.sqrt(n_grid), '--', color=color, linewidth=1,
-                label=f'{name}: sigma_1/sqrt(n)')
-        ax.plot(n_grid_slope, sigma_1 * np.sqrt(12. / (n_grid_slope * (n_grid_slope ** 2 - 1))), ':',
-                color=color, linewidth=1.5, label=f'{name}: sigma_1*sqrt(12/(n(n^2-1)))')
-    dropped = [r['label'] for r in rows if r['dropped']]
-    ax.set_xscale('log')
-    ax.set_yscale('log')
-    ax.set_xticks([1] + list(n_fit_list))
-    ax.set_xticklabels([str(v) for v in [1] + list(n_fit_list)])
-    ax.set_xlabel('n = number of reads fitted (n = 1: single raw read)')
-    ax.set_ylabel('noise of one exposure (ADU for n = 1; ADU per read for slopes)')
-    ax.set_title('Read noise from differences between exposures, / sqrt(2)  '
-                 f'(reads {FRAME_TIME:.3f} s apart, preamp gain 8)\n'
-                 'dashed: averaging n independent reads; '
-                 'dotted: least-squares slope over n reads (lever arm grows with n)\n'
-                 + (f'dropped (a frame with median > {sat_median:.0f} ADU): {", ".join(dropped)}'
-                    if dropped else 'no comparisons dropped for saturation'),
-                 fontsize=10)
-    ax.legend(fontsize=8)
-    fig.tight_layout()
-    save_or_show(fig, out_dir, 'read_noise_vs_n_reads.png', show=show)
-
-    return rows
 
 
 def run_ramp_blocks(out_dir, show=False, ramps=RAMPS_BLOCKS, n_block_list=N_BLOCK_LIST,
@@ -393,9 +222,11 @@ def run_ramp_blocks(out_dir, show=False, ramps=RAMPS_BLOCKS, n_block_list=N_BLOC
     ax.xaxis.set_minor_formatter(NullFormatter())
     ax.set_xlabel('Number of reads per fit (in same ramp)')
     ax.set_ylabel('Read noise (ADU per readout)')
-    # plain decimals instead of powers of 10 on the log axis (major and minor ticks)
-    ax.yaxis.set_major_formatter(FormatStrFormatter('%.1f'))
-    ax.yaxis.set_minor_formatter(FormatStrFormatter('%.1f'))
+    # plain decimals instead of powers of 10 on the log axis, with as many digits as each value
+    # needs (a fixed '%.1f' printed minor ticks below 0.1 all as '0.1')
+    fmt = FuncFormatter(lambda y, _: f'{y:g}')
+    ax.yaxis.set_major_formatter(fmt)
+    ax.yaxis.set_minor_formatter(fmt)
     ax.set_title('Read noise from reference pixels: neighboring blocks of n reads within one ramp, '
                  'differenced, / sqrt(2)\n'
                  'points: median over block pairs of the 5-sigma-clipped std (bars: min-max; '
@@ -569,5 +400,4 @@ def run(out_dir, show=False, file_list=FILE_LIST, block_size=BLOCK_SIZE, region_
 
 if __name__ == '__main__':
     run(out_dir=DEFAULT_OUT_DIR)
-    run_multi(out_dir=DEFAULT_OUT_DIR)
     run_ramp_blocks(out_dir=DEFAULT_OUT_DIR)

@@ -28,6 +28,9 @@ def run(out_dir, show=False, dirs=DIRS, block_size=BLOCK_SIZE):
     '''
     Make a bad pixel mask for each directory in dirs, and plot them side by side
 
+    Reference pixels (4-pix border of full 2048x2048 frames) are never flagged, and the
+    percentages are of the active pixels (see bad_pix.make_bad_pixel_mask()).
+
     INPUTS:
     out_dir (str): directory to write plots to
     show (bool): also show the plots
@@ -46,13 +49,15 @@ def run(out_dir, show=False, dirs=DIRS, block_size=BLOCK_SIZE):
         basenames.append(os.path.basename(os.path.normpath(d)))
 
     fig, axs = plt.subplots(1, len(masks), figsize=(8 * len(masks), 8), squeeze=False)
-    for ax, mask, title in zip(axs[0], masks, basenames):
-        # boolean mask: good pixels are light gray, bad pixels are red
+    for ax, mask, info, title in zip(axs[0], masks, infos, basenames):
+        # boolean mask: good pixels are light gray, bad pixels are red, reference pixels dark gray
         rgb = np.full(mask.shape + (3,), 0.85)
+        rgb[info['mask_ref']] = [0.4, 0.4, 0.4]
         rgb[mask] = [1., 0., 0.]
         ax.imshow(rgb, origin='lower', interpolation='nearest')
-        ax.set_title(f'{title}\n{np.sum(mask)} bad / {mask.size} pix '
-                     f'({100. * np.sum(mask) / mask.size:.2f}%)')
+        ax.set_title(f'{title}\n{info["n_bad"]} bad / {info["n_pix"]} active pix '
+                     f'({100. * info["n_bad"] / info["n_pix"]:.2f}%)'
+                     + (f'; dark gray: {info["n_ref"]}-pix reference border' if info['n_ref'] > 0 else ''))
         ax.set_xlabel('x (pix)')
         ax.set_ylabel('y (pix)')
     fig.suptitle('Bad pixels (some differences in settings)')

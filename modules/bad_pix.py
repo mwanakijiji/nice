@@ -8,6 +8,11 @@
 #       (The illumination is uneven, so each block gets its own median and sigma.)
 #   3.) it is not finite in read 2 - read 1
 #
+# Reference pixels (the outer n_ref rows/cols of a full 2048x2048 H2RG frame) have no photo-signal,
+# so the tests above don't apply to them: they are never flagged, and are left out of the block
+# medians and MADs and of the pixel counts. By default n_ref = 4 for full 2048x2048 frames and
+# 0 otherwise (windowed frames have no reference pixels).
+#
 # Usage as a module, e.g.:
 #   import sys; sys.path.insert(0, '/path/to/nice/modules')
 #   from bad_pix import make_bad_pixel_mask_from_dir
@@ -32,6 +37,8 @@ READ_FILE_REGEX = r'_R(\d+)_M(\d+)_N(\d+)\.fits$'
 # defaults
 BLOCK_SIZE_DEFAULT = 128
 N_SIGMA_DEFAULT = 7
+N_PIX_FULL = 2048          # side (pix) of a full H2RG frame
+N_REF_DEFAULT = 4          # reference pixel rows/cols on each edge of a full frame
 
 
 def ramp_group_read(file_name, read_file_regex=READ_FILE_REGEX):
@@ -85,7 +92,27 @@ def read_frame(file_name):
     return np.squeeze(fits.getdata(file_name)).astype(np.float64)
 
 
-def find_block_outliers(img, block_size=BLOCK_SIZE_DEFAULT, n_sigma=N_SIGMA_DEFAULT):
+def reference_pixel_mask(shape, n_ref):
+    '''
+    Mask of the reference pixels: the outer n_ref rows and columns on each edge
+
+    INPUTS:
+    shape (tuple[int, int]): frame shape
+    n_ref (int): reference pixel rows/cols on each edge (0: none)
+
+    OUTPUTS:
+    mask_ref (ndarray[bool]): True on reference pixels
+    '''
+    mask_ref = np.zeros(shape, dtype=bool)
+    if n_ref > 0:
+        mask_ref[:n_ref, :] = True
+        mask_ref[-n_ref:, :] = True
+        mask_ref[:, :n_ref] = True
+        mask_ref[:, -n_ref:] = True
+    return mask_ref
+
+
+def find_block_outliers(img, block_size=BLOCK_SIZE_DEFAULT, n_sigma=N_SIGMA_DEFAULT, valid=None):
     '''
     Split an image into square blocks, and flag pixels more than +-n_sigma*sigma from the
     median of their block, where sigma = 1.4826 * MAD of the block. If the image size is
@@ -95,6 +122,8 @@ def find_block_outliers(img, block_size=BLOCK_SIZE_DEFAULT, n_sigma=N_SIGMA_DEFA
     img (ndarray[float]): 2D image
     block_size (int): side length (pix) of the blocks
     n_sigma (float): outlier threshold in units of sigma
+    valid (ndarray[bool] or None): only these pixels enter the median and MAD, and only these
+        can be flagged (e.g. to leave out reference pixels); None: all pixels
 
     OUTPUTS:
     mask (ndarray[bool]): True where a pixel is an outlier in its block
@@ -105,6 +134,8 @@ def find_block_outliers(img, block_size=BLOCK_SIZE_DEFAULT, n_sigma=N_SIGMA_DEFA
     block_size = int(block_size)
     if block_size < 1:
         raise ValueError(f'block_size must be >= 1; got {block_size}')
+    if valid is None:
+        valid = np.ones(img.shape, dtype=bool)
 
     mask = np.zeros(img.shape, dtype=bool)
     n_blocks_zero_sigma = 0
@@ -112,22 +143,24 @@ def find_block_outliers(img, block_size=BLOCK_SIZE_DEFAULT, n_sigma=N_SIGMA_DEFA
     for y0 in range(0, img.shape[0], block_size):
         for x0 in range(0, img.shape[1], block_size):
             block = img[y0:y0 + block_size, x0:x0 + block_size]
-            finite = np.isfinite(block)
-            if not np.any(finite):
+            use = np.isfinite(block) & valid[y0:y0 + block_size, x0:x0 + block_size]
+            if not np.any(use):
                 continue
 
-            med = np.median(block[finite])
+            med = np.median(block[use])
             # 1.4826 * MAD = sigma for Gaussian noise
-            sigma = 1.4826 * np.median(np.abs(block[finite] - med))
+            sigma = 1.4826 * np.median(np.abs(block[use] - med))
             if sigma == 0:
                 n_blocks_zero_sigma += 1
 
-            mask[y0:y0 + block_size, x0:x0 + block_size] = finite & (np.abs(block - med) > n_sigma * sigma)
+            with np.errstate(invalid='ignore'):
+                mask[y0:y0 + block_size, x0:x0 + block_size] = use & (np.abs(block - med) > n_sigma * sigma)
 
     return mask, n_blocks_zero_sigma
 
 
-def make_bad_pixel_mask(cds, block_size=BLOCK_SIZE_DEFAULT, n_sigma=N_SIGMA_DEFAULT, verbose=True):
+def make_bad_pixel_mask(cds, block_size=BLOCK_SIZE_DEFAULT, n_sigma=N_SIGMA_DEFAULT, n_ref=None,
+                        verbose=True):
     '''
     Make a bad pixel mask from a CDS frame (read 2 - read 1)
 
@@ -135,20 +168,29 @@ def make_bad_pixel_mask(cds, block_size=BLOCK_SIZE_DEFAULT, n_sigma=N_SIGMA_DEFA
     cds (ndarray[float]): 2D difference frame, read 2 - read 1
     block_size (int): side length (pix) of the square blocks for the median and MAD
     n_sigma (float): outlier threshold in units of each block's sigma (1.4826 * MAD)
+    n_ref (int or None): reference pixel rows/cols on each edge, which are never flagged and are
+        left out of the statistics and counts; None: N_REF_DEFAULT for a full
+        N_PIX_FULL x N_PIX_FULL frame, 0 otherwise
     verbose (bool): print a summary
 
     OUTPUTS:
-    mask_bad (ndarray[bool]): True where a pixel is bad
-    info (dict): the component masks ('nonfinite', 'negative', 'outlier') and counts
+    mask_bad (ndarray[bool]): True where a pixel is bad (always False on reference pixels)
+    info (dict): the component masks ('nonfinite', 'negative', 'outlier', 'ref') and counts;
+        'n_pix' is the number of active (non-reference) pixels
     '''
 
     cds = np.asarray(cds, dtype=np.float64)
-    n_pix = cds.size
+    if n_ref is None:
+        n_ref = N_REF_DEFAULT if cds.shape == (N_PIX_FULL, N_PIX_FULL) else 0
+    mask_ref = reference_pixel_mask(cds.shape, n_ref)
+    active = ~mask_ref
+    n_pix = int(np.sum(active))
 
-    mask_nonfinite = ~np.isfinite(cds)
+    mask_nonfinite = ~np.isfinite(cds) & active
     with np.errstate(invalid='ignore'):
-        mask_negative = cds < 0  # False where cds is NaN
-    mask_outlier, n_blocks_zero_sigma = find_block_outliers(cds, block_size=block_size, n_sigma=n_sigma)
+        mask_negative = (cds < 0) & active  # False where cds is NaN
+    mask_outlier, n_blocks_zero_sigma = find_block_outliers(cds, block_size=block_size, n_sigma=n_sigma,
+                                                            valid=active)
     mask_bad = mask_nonfinite | mask_negative | mask_outlier
 
     n_blocks = int(np.ceil(cds.shape[0] / block_size) * np.ceil(cds.shape[1] / block_size))
@@ -156,20 +198,26 @@ def make_bad_pixel_mask(cds, block_size=BLOCK_SIZE_DEFAULT, n_sigma=N_SIGMA_DEFA
     info = {
         'block_size': int(block_size),
         'n_sigma': n_sigma,
+        'n_ref': int(n_ref),
         'n_blocks': n_blocks,
         'n_blocks_zero_sigma': n_blocks_zero_sigma,
         'mask_nonfinite': mask_nonfinite,
         'mask_negative': mask_negative,
         'mask_outlier': mask_outlier,
+        'mask_ref': mask_ref,
         'n_nonfinite': int(np.sum(mask_nonfinite)),
         'n_negative': int(np.sum(mask_negative)),
         'n_outlier': int(np.sum(mask_outlier)),
         'n_bad': int(np.sum(mask_bad)),
+        'n_ref_pix': int(np.sum(mask_ref)),
         'n_pix': n_pix,
     }
 
     if verbose:
-        print(f'Read 2 - read 1: shape {cds.shape}, median {np.nanmedian(cds):.2f} ADU')
+        print(f'Read 2 - read 1: shape {cds.shape}, median {np.nanmedian(cds[active]):.2f} ADU (active pixels)')
+        if n_ref > 0:
+            print(f'  reference pixels ({n_ref} rows/cols on each edge): {info["n_ref_pix"]} pix, '
+                  f'left out; percentages below are of the {n_pix} active pix')
         print(f'  non-finite: {info["n_nonfinite"]} pix')
         print(f'  negative: {info["n_negative"]} pix ({100. * info["n_negative"] / n_pix:.3f}%)')
         print(f'  beyond +-{n_sigma} sigma of their {block_size}x{block_size}-pix block '
@@ -182,14 +230,14 @@ def make_bad_pixel_mask(cds, block_size=BLOCK_SIZE_DEFAULT, n_sigma=N_SIGMA_DEFA
 
 
 def make_bad_pixel_mask_from_files(file_read1, file_read2, block_size=BLOCK_SIZE_DEFAULT,
-                                   n_sigma=N_SIGMA_DEFAULT, verbose=True):
+                                   n_sigma=N_SIGMA_DEFAULT, n_ref=None, verbose=True):
     '''
     Make a bad pixel mask from two read files (read 2 - read 1)
 
     INPUTS:
     file_read1 (str): FITS file of read 1
     file_read2 (str): FITS file of read 2
-    block_size, n_sigma, verbose: as in make_bad_pixel_mask()
+    block_size, n_sigma, n_ref, verbose: as in make_bad_pixel_mask()
 
     OUTPUTS:
     mask_bad (ndarray[bool]): True where a pixel is bad
@@ -199,7 +247,8 @@ def make_bad_pixel_mask_from_files(file_read1, file_read2, block_size=BLOCK_SIZE
         print(f'  read 1: {file_read1}\n  read 2: {file_read2}')
 
     cds = read_frame(file_read2) - read_frame(file_read1)
-    mask_bad, info = make_bad_pixel_mask(cds, block_size=block_size, n_sigma=n_sigma, verbose=verbose)
+    mask_bad, info = make_bad_pixel_mask(cds, block_size=block_size, n_sigma=n_sigma, n_ref=n_ref,
+                                         verbose=verbose)
     info['file_read1'] = file_read1
     info['file_read2'] = file_read2
 
@@ -207,14 +256,14 @@ def make_bad_pixel_mask_from_files(file_read1, file_read2, block_size=BLOCK_SIZE
 
 
 def make_bad_pixel_mask_from_dir(data_dir, block_size=BLOCK_SIZE_DEFAULT, n_sigma=N_SIGMA_DEFAULT,
-                                 n_reads_expected=None, read_file_pattern=READ_FILE_PATTERN,
+                                 n_ref=None, n_reads_expected=None, read_file_pattern=READ_FILE_PATTERN,
                                  read_file_regex=READ_FILE_REGEX, verbose=True):
     '''
     Make a bad pixel mask from the first two reads of the sequence in a directory
 
     INPUTS:
     data_dir (str): directory of the reads (searched recursively)
-    block_size, n_sigma, verbose: as in make_bad_pixel_mask()
+    block_size, n_sigma, n_ref, verbose: as in make_bad_pixel_mask()
     n_reads_expected (int or None): if given, warn if the number of reads found differs
     read_file_pattern, read_file_regex: as in find_reads()
 
@@ -231,7 +280,7 @@ def make_bad_pixel_mask_from_dir(data_dir, block_size=BLOCK_SIZE_DEFAULT, n_sigm
         raise ValueError('Fewer than 2 reads; cannot make read 2 - read 1')
 
     return make_bad_pixel_mask_from_files(file_list[0], file_list[1], block_size=block_size,
-                                          n_sigma=n_sigma, verbose=verbose)
+                                          n_sigma=n_sigma, n_ref=n_ref, verbose=verbose)
 
 
 def write_mask_fits(mask_bad, info, file_name_write):
@@ -256,12 +305,15 @@ def write_mask_fits(mask_bad, info, file_name_write):
                          'directory of the reads')
     hdr['BLKSIZE'] = (info['block_size'], 'side (pix) of blocks for median and MAD')
     hdr['NSIGMA'] = (info['n_sigma'], 'outlier threshold, units of 1.4826*MAD of block')
+    hdr['NREF'] = (info['n_ref'], 'reference pix rows/cols per edge, never flagged')
+    hdr['NPIXACT'] = (info['n_pix'], 'active (non-reference) pixels')
     hdr['NBADNEG'] = (info['n_negative'], 'pixels negative in read 2 - read 1')
     hdr['NBADOUT'] = (info['n_outlier'], 'pixels beyond NSIGMA of their block')
     hdr['NBADNAN'] = (info['n_nonfinite'], 'pixels non-finite in read 2 - read 1')
     hdr['NBAD'] = (info['n_bad'], 'bad pixels in total (union)')
     hdr['COMMENT'] = 'Bad pixels: negative, or beyond +-NSIGMA*1.4826*MAD of the median of their'
     hdr['COMMENT'] = 'BLKSIZE x BLKSIZE block, in read 2 - read 1; or non-finite.'
+    hdr['COMMENT'] = 'The NREF outer rows/cols (reference pixels) are left out and set to 0.'
 
     hdu.writeto(file_name_write, overwrite=True)
 
@@ -304,6 +356,9 @@ def main():
                         help=f'side (pix) of blocks for median and MAD (default {BLOCK_SIZE_DEFAULT})')
     parser.add_argument('--n_sigma', type=float, default=N_SIGMA_DEFAULT,
                         help=f'outlier threshold in units of 1.4826*MAD (default {N_SIGMA_DEFAULT})')
+    parser.add_argument('--n_ref', type=int, default=None,
+                        help=f'reference pixel rows/cols per edge, left out (default: {N_REF_DEFAULT} '
+                             f'for {N_PIX_FULL}x{N_PIX_FULL} frames, else 0)')
     parser.add_argument('--n_reads_expected', type=int, default=None)
     parser.add_argument('--dir_write', default='./output_bad_pixel_mask/')
     parser.add_argument('--file_name_mask', default='bad_pixel_mask.fits')
@@ -313,7 +368,7 @@ def main():
     os.makedirs(args.dir_write, exist_ok=True)
 
     mask_bad, info = make_bad_pixel_mask_from_dir(args.data_dir, block_size=args.block_size,
-                                                  n_sigma=args.n_sigma,
+                                                  n_sigma=args.n_sigma, n_ref=args.n_ref,
                                                   n_reads_expected=args.n_reads_expected)
 
     file_name_fits = os.path.join(args.dir_write, args.file_name_mask)
@@ -324,7 +379,8 @@ def main():
     plot_mask(mask_bad,
               title_plot=f'Bad pixels (red): negative in read 2 - read 1, or beyond +-{args.n_sigma} sigma '
                          f'of their {args.block_size}x{args.block_size}-pix block\n'
-                         f'{info["n_bad"]} of {info["n_pix"]} pix ({100. * info["n_bad"] / info["n_pix"]:.3f}%)',
+                         f'{info["n_bad"]} of {info["n_pix"]} active pix ({100. * info["n_bad"] / info["n_pix"]:.3f}%)'
+                         + (f'; {info["n_ref"]}-pix reference border left out' if info['n_ref'] > 0 else ''),
               file_name_write=file_name_png)
     print(f'Saved {file_name_png}')
 
