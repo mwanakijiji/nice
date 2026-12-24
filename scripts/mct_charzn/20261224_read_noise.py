@@ -4,12 +4,13 @@ Read noise from one CDS frame (2 reads, preamp gain 8)
 Convention as in 20261110_cds_tiles_tesselation.py: 'read noise' = noise of one CDS frame (ADU);
 the noise of a single read is that / sqrt(2) (assuming the two reads are uncorrelated).
 
-Standalone: run() builds its own bad pixel mask and best region for estimate 3.).
+Standalone: run_same_readout() builds its own bad pixel mask and best region for estimate 3.).
 '''
 
 import os
 import sys
 from pathlib import Path
+import ipdb
 
 import numpy as np
 import matplotlib.pyplot as plt
@@ -71,8 +72,9 @@ def ref_pixel_residuals(frame, n_ref, ch_width):
 def ref_index_groups(shape, n_ref, ch_width):
     '''
     Flat indices of the reference pixels, in the groups whose medians are subtracted in
-    ref_pixel_residuals(): one group per output channel in the bottom and top rows, and one
-    per strip for the left and right columns
+    ref_pixel_residuals(): one group per output channel in the bottom and top rows (full width,
+    i.e. including the corners, so that the groups line up with the channels), and one per strip
+    for the left and right columns (without the corners)
 
     INPUTS:
     shape (tuple[int, int]): frame shape
@@ -81,9 +83,11 @@ def ref_index_groups(shape, n_ref, ch_width):
     OUTPUTS:
     (list[ndarray[int]]): flat indices of each group
     '''
+    if shape[1] % ch_width != 0:
+        raise ValueError(f'{shape[1]} columns is not a whole number of {ch_width}-pix channels')
     idx = np.arange(shape[0] * shape[1]).reshape(shape)
     groups = []
-    for strip in [idx[:n_ref, n_ref:-n_ref], idx[-n_ref:, n_ref:-n_ref]]:       # bottom, top rows
+    for strip in [idx[:n_ref, :], idx[-n_ref:, :]]:                             # bottom, top rows
         for c0 in range(0, strip.shape[1], ch_width):
             groups.append(strip[:, c0:c0 + ch_width].ravel())
     for strip in [idx[n_ref:-n_ref, :n_ref], idx[n_ref:-n_ref, -n_ref:]]:       # left, right cols
@@ -143,38 +147,65 @@ def run_ramp_blocks(out_dir, show=False, ramps=RAMPS_BLOCKS, n_block_list=N_BLOC
     show (bool): also show the plot
     ramps (list[tuple[str, str]]): (label, directory) of each full-frame ramp
     n_block_list (list[int]): block sizes
-    n_ref, ch_width: as in run()
+    n_ref, ch_width: as in run_same_readout()
 
     OUTPUTS:
     (list[dict]): one per (ramp, n): 'label', 'n', 'n_pairs', 'sigma_mad', 'sigma_clip' (medians
         over pairs; ADU for n = 1, ADU per read otherwise), 'sigma_clip_all' (list, per pair)
     '''
     print('\n=== Read noise vs. number of reads fitted, reference pixels, blocks within one ramp ===')
+    # one dict of results per (ramp, n)
     rows = []
+    # --- noise of each ramp, for each block size n ---
     for label, d in ramps:
+        # the reads of this ramp, in time order
         files = find_reads(d)
         n_reads = len(files)
         # keep only the reference pixels of each read (as a 1D vector), to save memory
         first = read_frame(files[0])
+        # flat (1D) indices of the reference pixels, one array per channel (top/bottom rows) or strip
+        # (left/right cols)
         groups = ref_index_groups(first.shape, n_ref=n_ref, ch_width=ch_width)
+        # the same indices joined into one array, group after group
         idx_all = np.concatenate(groups)
+        # start/end positions of each group in idx_all: group i is idx_all[bounds[i]:bounds[i + 1]]
         bounds = np.cumsum([0] + [len(g) for g in groups])
+        # reference pixel values of each read, in the order of idx_all: one 1D array per read (the first
+        # read is already in memory; the others are read in here)
         refs = [first.ravel()[idx_all]] + [read_frame(f).ravel()[idx_all] for f in files[1:]]
 
+        # remove bias changes that occur between the blocks of frames
+        # (for n>2, this is done between slopes, so it actually removes changes in the bias change RATE between the blocks) 
+        # subtract from each group (channel/strip) its own median, as in ref_pixel_residuals(), but
+        # for values that are already a 1D vector in the order of idx_all
         def resid(v):
             return np.concatenate([v[b0:b1] - np.median(v[b0:b1]) for b0, b1 in zip(bounds[:-1], bounds[1:])])
 
+        # loop over the number of possible n frames to fit slopes to
         for n in n_block_list:
+            # number of whole blocks of n reads in the ramp; left-over reads at the end are not used
             n_blocks = n_reads // n
+            # at least 2 blocks are needed to make one difference
             if n_blocks < 2:
                 continue
+            # consecutive, non-overlapping blocks: block i is reads i*n to (i + 1)*n - 1
             blocks = [refs[i * n:(i + 1) * n] for i in range(n_blocks)]
+            # reduce each block to one value per pixel: the read itself (n = 1) or the fitted slope
+            # (n >= 2)
             vals = [b[0] if n == 1 else ramp_slope(b) for b in blocks]
+            # noise of each pair of blocks, by the two statistics (see docstring)
             s_mad, s_clip = [], []
+            # pairs of neighboring blocks: (0, 1), (1, 2), ...; the blocks have no reads in common, but
+            # each middle block is used in two pairs, so the pairs are not fully independent
             for a, b in zip(vals[:-1], vals[1:]):
+                # the difference removes what is the same in both blocks (e.g. pixel offsets for
+                # n = 1, a constant slope for n >= 2); its noise is sqrt(2) x that of one block,
+                # hence the division
                 r = resid((b - a) / np.sqrt(2))
                 s_mad.append(robust_std(r))
+                # [2] is the standard deviation (the function returns mean, median, std)
                 s_clip.append(sigma_clipped_stats(r, sigma=5)[2])
+            # combine the pairs by their median; also keep the per-pair values, for the min-max bars
             rows.append({'label': label, 'n': n, 'n_pairs': len(s_clip),
                          'sigma_mad': float(np.median(s_mad)), 'sigma_clip': float(np.median(s_clip)),
                          'sigma_clip_all': s_clip})
@@ -182,22 +213,29 @@ def run_ramp_blocks(out_dir, show=False, ramps=RAMPS_BLOCKS, n_block_list=N_BLOC
     # --- table ---
     print(f'{"ramp":36s} {"n":>3s} {"pairs":>5s} {"1.4826*MAD":>11s} {"clipped std":>12s} '
           f'{"min-max clipped":>17s}   (ADU for n = 1, ADU/read for n >= 2)')
+    # one line per (ramp, n); min-max is over the block pairs
     for r in rows:
         print(f'{r["label"]:36s} {r["n"]:3d} {r["n_pairs"]:5d} {r["sigma_mad"]:11.2f} {r["sigma_clip"]:12.2f} '
               f'{min(r["sigma_clip_all"]):8.2f}-{max(r["sigma_clip_all"]):<8.2f}')
 
     # --- plot (slopes only, n >= 2) ---
     fig, ax = plt.subplots(figsize=(11, 7))
+    # one color per ramp
     colors = plt.cm.tab10(np.arange(len(ramps)) % 10)
+    # largest n of any ramp; sets the extent of the expected curves and the tick marks
     n_max = max(r['n'] for r in rows)
+    # finely spaced (non-integer) n, only to draw the expected curves smoothly
     n_grid_slope = np.logspace(np.log10(2), np.log10(n_max * 1.2), 200)
     for (label, _), color in zip(ramps, colors):
+        # results of this ramp only; skip it if it was too short for any n
         rr = [r for r in rows if r['label'] == label]
         if not rr:
             continue
         # n >= 2: least-squares slopes (ADU per read), connected
         rs = [r for r in rr if r['n'] >= 2]
         if rs:
+            # bars go from the smallest to the largest value over the block pairs (not a 1-sigma
+            # error)
             ax.errorbar([r['n'] for r in rs], [r['sigma_clip'] for r in rs],
                         yerr=[[r['sigma_clip'] - min(r['sigma_clip_all']) for r in rs],
                               [max(r['sigma_clip_all']) - r['sigma_clip'] for r in rs]],
@@ -216,7 +254,9 @@ def run_ramp_blocks(out_dir, show=False, ramps=RAMPS_BLOCKS, n_block_list=N_BLOC
             prev = r['n_pairs']
             ax.annotate(str(r['n_pairs']), (r['n'], r['sigma_clip']), textcoords='offset points',
                         xytext=(4, 4), ha='left', va='bottom', fontsize=6, color=color)
+    # empty curve, only to get a single legend entry for all of the dotted curves
     ax.plot([], [], 'k:', linewidth=1.2, label='Expected least-squares slope') # sigma_2*sqrt(6/(n(n^2-1)))
+    # log-log axes, with x ticks labeled at chosen integers n (minor x tick labels are off)
     ax.set_xscale('log')
     ax.set_yscale('log')
     n_ticks = [v for v in [2, 3, 4, 5, 6, 8, 10, 15, 20, 25] if v <= n_max]
@@ -224,7 +264,7 @@ def run_ramp_blocks(out_dir, show=False, ramps=RAMPS_BLOCKS, n_block_list=N_BLOC
     ax.set_xticklabels([str(v) for v in n_ticks])
     ax.xaxis.set_minor_formatter(NullFormatter())
     ax.set_xlabel('Number of reads per fit (in same ramp)')
-    ax.set_ylabel('Read noise (ADU per readout)')
+    ax.set_ylabel('Read noise based on fitted slope frames (ADU per readout)')
     # plain decimals instead of powers of 10 on the log axis, with as many digits as each value
     # needs (a fixed '%.1f' printed minor ticks below 0.1 all as '0.1')
     fmt = FuncFormatter(lambda y, _: f'{y:g}')
@@ -312,6 +352,7 @@ def plot_regions(cds, mask, region, n_ref, ch_width, seq_name, out_dir, show=Fal
                       f'2.) yellow dashed: active area [{n_ref}:{ny - n_ref}, {n_ref}:{nx - n_ref}]\n'
                       f'3.) blue: best region [y {region["y0"]}:{region["y1"]}, '
                       f'x {region["x0"]}:{region["x1"]}]; {n_bad_reg} bad pix in it (red) left out\n'
+                      f'noise in 2.) and 3.) is from differences of horizontally adjacent pixels, / sqrt(2)\n'
                       f'magenta: output-channel boundaries (every {ch_width} cols)',
                       fontsize=10)
     axes[1].set_title(f'Blow-up of the lower-left corner ({zoom}x{zoom} pix)\n'
@@ -323,13 +364,47 @@ def plot_regions(cds, mask, region, n_ref, ch_width, seq_name, out_dir, show=Fal
                       f'red: {n_bad_reg} bad pix, left out of estimate 3.)',
                       fontsize=10)
     # fixed margins (tight_layout clipped the multi-line titles)
-    fig.subplots_adjust(left=0.04, right=0.99, bottom=0.07, top=0.85, wspace=0.15)
+    fig.subplots_adjust(left=0.04, right=0.99, bottom=0.07, top=0.84, wspace=0.15)
     return save_or_show(fig, out_dir, 'read_noise_regions.png', show=show)
 
 
-def run(out_dir, show=False, file_list=FILE_LIST, block_size=BLOCK_SIZE, region_size=REGION_SIZE,
-        n_ref=N_REF, ch_width=CH_WIDTH):
+def plot_ref_pixel_mask(shape: tuple[int, int], n_ref: int, ch_width: int, out_dir: str,
+                        show: bool = False, zoom: int = 32) -> str:
     '''
+    FYI boolean plot of the pixels considered to be reference pixels, i.e. exactly those returned
+    by ref_index_groups(): the full frame (left), and a blow-up of the lower-left corner (right)
+
+    INPUTS:
+    shape (tuple[int, int]): frame shape
+    n_ref, ch_width: as in ref_index_groups()
+    out_dir (str): directory to write the plot to
+    show (bool): also show the plot
+    zoom (int): size of the blow-up (pix on a side)
+
+    OUTPUTS:
+    (str): path of the plot
+    '''
+    is_ref = np.zeros(shape, dtype=bool)
+    is_ref.flat[np.concatenate(ref_index_groups(shape, n_ref=n_ref, ch_width=ch_width))] = True
+
+    fig, axes = plt.subplots(1, 2, figsize=(20, 10))
+    for ax in axes:
+        ax.imshow(is_ref, origin='lower', cmap='gray', vmin=0, vmax=1, interpolation='nearest')
+        ax.set_xlabel('x (pix)')
+        ax.set_ylabel('y (pix)')
+    axes[0].set_title(f'Reference pixels (white = True): {np.sum(is_ref)} of {is_ref.size} pix')
+    axes[1].set_xlim(-0.5, zoom - 0.5)
+    axes[1].set_ylim(-0.5, zoom - 0.5)
+    axes[1].set_title(f'Blow-up of the lower-left corner ({zoom}x{zoom} pix)')
+    fig.tight_layout()
+    return save_or_show(fig, out_dir, 'read_noise_ref_pixel_mask.png', show=show)
+
+
+def run_same_readout(out_dir, show=False, file_list=FILE_LIST, block_size=BLOCK_SIZE,
+                     region_size=REGION_SIZE, n_ref=N_REF, ch_width=CH_WIDTH):
+    '''
+    Read noise from the pixel-to-pixel scatter within one CDS frame
+
     INPUTS:
     out_dir (str): directory to write plots to
     show (bool): also show the plot
@@ -344,6 +419,8 @@ def run(out_dir, show=False, file_list=FILE_LIST, block_size=BLOCK_SIZE, region_
     '''
     print('\n=== Read noise ===')
     print(f'{len(file_list)} reads: {[os.path.basename(f) for f in file_list]}')
+
+    # single CDS frame
     cds = read_frame(file_list[1]) - read_frame(file_list[0])
 
     # bad pixel mask and best region of this same CDS frame, for estimate 3.)
@@ -366,13 +443,14 @@ def run(out_dir, show=False, file_list=FILE_LIST, block_size=BLOCK_SIZE, region_
     reg_diff = reg_diff[np.isfinite(reg_diff)]
 
     results = {}
-    for label, x in [('reference pixels', ref_resid),
-                     ('active pix, adjacent diffs', adj_diff),
-                     (f'best region {region["size"]}, adjacent diffs, good pix', reg_diff)]:
+    for label, x in [('reference pixels, channel/strip median subtracted', ref_resid),
+                     ('active pix, diffs of horizontally adjacent pix', adj_diff),
+                     (f'best region {region["size"]}, diffs of horizontally adjacent good pix',
+                      reg_diff)]:
         _, _, std_clip = sigma_clipped_stats(x, sigma=5)
         sig = robust_std(x)
         results[label] = (sig, std_clip, x)
-        print(f'{label:45s} N = {x.size:8d}:  CDS noise = {sig:7.2f} ADU (1.4826*MAD), '
+        print(f'{label:62s} N = {x.size:8d}:  CDS noise = {sig:7.2f} ADU (1.4826*MAD), '
               f'{std_clip:7.2f} ADU (5-sigma-clipped std)  ->  per read = {sig / np.sqrt(2):7.2f} ADU')
 
     # --- plot: histograms with the Gaussian of the robust sigma ---
@@ -388,13 +466,16 @@ def run(out_dir, show=False, file_list=FILE_LIST, block_size=BLOCK_SIZE, region_
     ax.set_ylabel('probability density')
     seq_name = os.path.basename(os.path.dirname(file_list[0]))
     ax.set_title(f'Read noise, {seq_name} (CDS, preamp gain 8)\n'
-                 'dotted: Gaussians with sigma = 1.4826*MAD; adjacent diffs divided by sqrt(2)')
+                 'active pix and best region: differences of horizontally adjacent pixels, / sqrt(2)\n'
+                 'reference pixels: values minus their channel/strip median (no differencing)\n'
+                 'dotted: Gaussians with sigma = 1.4826*MAD', fontsize=10)
     ax.legend(fontsize=9)
     fig.tight_layout()
     save_or_show(fig, out_dir, 'read_noise.png', show=show)
 
     plot_regions(cds, mask, region, n_ref=n_ref, ch_width=ch_width, seq_name=seq_name,
                  out_dir=out_dir, show=show)
+    plot_ref_pixel_mask(cds.shape, n_ref=n_ref, ch_width=ch_width, out_dir=out_dir, show=show)
 
     out = {label: (sig, std_clip) for label, (sig, std_clip, _) in results.items()}
     out['region'] = region
@@ -402,5 +483,5 @@ def run(out_dir, show=False, file_list=FILE_LIST, block_size=BLOCK_SIZE, region_
 
 
 if __name__ == '__main__':
-    run(out_dir=DEFAULT_OUT_DIR)
+    run_same_readout(out_dir=DEFAULT_OUT_DIR)
     run_ramp_blocks(out_dir=DEFAULT_OUT_DIR)
