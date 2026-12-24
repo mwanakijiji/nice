@@ -8,6 +8,8 @@ Standalone: run() builds its own bad pixel mask and best region for estimate 3.)
 '''
 
 import os
+import sys
+from pathlib import Path
 
 import numpy as np
 import matplotlib.pyplot as plt
@@ -15,13 +17,15 @@ from matplotlib.patches import Rectangle
 from matplotlib.ticker import FuncFormatter, NullFormatter
 from astropy.stats import sigma_clipped_stats
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'modules'))
+
 from bad_pix import find_reads, read_frame, make_bad_pixel_mask_from_dir
 from best_region import find_best_region
 from charzn_utils import robust_std, save_or_show, DEFAULT_OUT_DIR
 
 # --- prepopulated inputs ---
-DIR_READ_NOISE = ('/Users/eckhartspalding/Documents/job_science/postdoc_eth/nice/mct_detector/data/'
-                  '20261202_fuller_characterization/CDSReference/20261202092129/')
+DIR_DATA = '/data/mct_nice_data/H2RG-C001-ASIC-SC2-B-010-JWST'
+DIR_READ_NOISE = os.path.join(DIR_DATA, 'CDSReference', '20261202092129')
 FILE_LIST = find_reads(DIR_READ_NOISE)
 
 BLOCK_SIZE = 2048          # for the bad pixel mask
@@ -32,17 +36,16 @@ FRAME_TIME = 1.47528       # s between reads (FRMTIME in the headers)
 
 # --- inputs for run_ramp_blocks(): full-frame ramps taken after the 2026-11-25 electrical fix
 # (only full frames have reference pixels; windowed frames don't) ---
-DIR_MCT = '/Users/eckhartspalding/Documents/job_science/postdoc_eth/nice/mct_detector'
-DATA_ROOT_20261202 = os.path.join(DIR_MCT, 'data', '20261202_fuller_characterization')
+DIR_RAMPS = os.path.join(DIR_DATA, 'UpTheRamp')
 RAMPS_BLOCKS = [
     # (label, directory)
-    ('20261125071904, 50 reads, ~89 K', os.path.join(DIR_MCT, 'troubleshooting', '20261125071904')),
-    ('20261202093647, 20 reads, ~89 K', os.path.join(DATA_ROOT_20261202, 'UpTheRamp', '20261202093647')),
-    ('20261202100309, 20 reads, ~89 K', os.path.join(DATA_ROOT_20261202, 'UpTheRamp', '20261202100309')),
-    ('20261210141828, 10 reads, ~89 K', os.path.join(DIR_MCT, 'data', '20261210_dark_current', '20261210141828')),
-    ('20261211064551, 10 reads, ~100 K', os.path.join(DIR_MCT, 'data', '20261210_dark_current', '20261211064551')),
-    ('20261211114443, 10 reads, ~105 K', os.path.join(DIR_MCT, 'data', '20261210_dark_current', '20261211114443')),
-    ('20261214115931, 10 reads, ~115 K', os.path.join(DIR_MCT, 'data', '20261210_dark_current', '20261214115931')),
+    ('20261125071904, 50 reads, ~89 K', os.path.join(DIR_RAMPS, '20261125071904')),
+    ('20261202093647, 20 reads, ~89 K', os.path.join(DIR_RAMPS, '20261202093647')),
+    ('20261202100309, 20 reads, ~89 K', os.path.join(DIR_RAMPS, '20261202100309')),
+    ('20261210141828, 10 reads, ~89 K', os.path.join(DIR_RAMPS, '20261210141828')),
+    ('20261211064551, 10 reads, ~100 K', os.path.join(DIR_RAMPS, '20261211064551')),
+    ('20261211114443, 10 reads, ~105 K', os.path.join(DIR_RAMPS, '20261211114443')),
+    ('20261214115931, 10 reads, ~115 K', os.path.join(DIR_RAMPS, '20261214115931')),
 ]
 N_BLOCK_LIST = list(range(1, 26))   # block sizes (reads per fit); n = 1 is the raw read; n > N_reads // 2 is skipped per ramp
 
